@@ -1,21 +1,22 @@
+# Keep keys and local state out of the build context: compose bind-mounts the
+# checkout at run time, so the image never needs them.
+.git
 node_modules
 dist
-.git
 .env
 .env.*
 !.env.example
-*.log
-screenshots
-qa-shots
-output
-.gev-logs
-.gev-cache
-.DS_Store
-.gstack
-3d-models
+**/ENVIRONMENT
 pinokio/ENVIRONMENT
 pinokio/.installed
-docs/media
-.agents
-.github
-agent-transcripts
+.gev-cache
+.gev-logs
+qa-artifacts
+qa-shots
+screenshots
+output
+*.log
+.DS_Store
+# AppleDouble sidecars from a macOS `tar` copy; `npm test` would otherwise
+# collect `._*.test.mjs` as test files.
+._*

@@ -5,7 +5,6 @@
  * module so density cannot drift into contradictory mode semantics again.
  */
 
-export const DENSITY_STOPS = Object.freeze([0, 25, 50, 75, 100]);
 export const ALLOCATION_ELASTIC = 'ELASTIC';
 export const ALLOCATION_WEIGHTED = 'WEIGHTED';
 export const ALLOCATION_STRATEGIES = Object.freeze([
@@ -13,35 +12,16 @@ export const ALLOCATION_STRATEGIES = Object.freeze([
   ALLOCATION_WEIGHTED,
 ]);
 
-// The keyhole's default 1% outside opacity is appropriate for text, but it
-// made side aircraft brackets effectively disappear while the same contacts
-// remained eligible. AIR geometry therefore gets a readable floor, without
-// changing label budgets.
-//
-// The floor is 0.35 AT THE DEFAULT OUTSIDE OPACITY, and it SCALES with the
-// OUTSIDE slider rather than overriding it. A flat 0.35 made that slider a
-// no-op for aircraft: dialling it down to 1% still painted brackets at 35%, so
-// the control did nothing across a third of its travel while visibly working
-// for labels. A setting that moves everything except the thing the operator is
-// looking at is a broken control, not a safety net.
+// AIR brackets get an alpha floor outside the keyhole so side aircraft stay
+// visible at the default 1% outside opacity. The floor scales with the OUTSIDE
+// slider; a flat floor would make that slider a no-op for aircraft.
 export const AIRCRAFT_BRACKET_ALPHA_FLOOR = 0.35;
 
 /**
- * Mirror of celestialRing's KEYHOLE_OUTSIDE_OPACITY_DEFAULT — the OUTSIDE
- * setting the bracket look is calibrated at, so `AIRCRAFT_BRACKET_ALPHA_FLOOR`
- * lands EXACTLY at the shipped default. Mirrored rather than imported so this
- * stays a pure policy module with no Cesium dependency; detectionPolicy.test.mjs
- * imports the real constant and pins the two together so they cannot drift.
- *
- * It MOVES WITH THE DEFAULT (0.05 → 0.03 → 0.01; owner final lock 2026-08-24).
- * That pin is the tripwire
- * for exactly this change, and the decision it forces is which of two things the
- * approval attaches to: the bracket BRIGHTNESS, or the slider POSITION. It is
- * the brightness — the floor exists so side aircraft brackets stay readable at
- * whatever the default is, and the owner's directive moved the label default,
- * not the bracket look. Holding the anchor at 0.05 instead would dim brackets to
- * 0.07 on a first run at the 1% default, which is the dead-zone complaint in
- * reverse.
+ * Mirror of celestialRing's KEYHOLE_OUTSIDE_OPACITY_DEFAULT, the OUTSIDE setting where
+ * AIRCRAFT_BRACKET_ALPHA_FLOOR applies exactly. Mirroring keeps this policy free of
+ * Cesium. detectionPolicy.test.mjs pins the two together. The anchor follows the default
+ * so bracket brightness stays fixed there.
  */
 export const AIRCRAFT_BRACKET_FLOOR_ANCHOR = 0.01;
 
@@ -92,14 +72,18 @@ export function aircraftBracketAlphaFloor(outsideOpacity) {
  * @param {number} keyholeAlpha - Radial keyhole alpha for this contact.
  * @param {number} [outsideOpacity] - Live OUTSIDE slider value. Omitted means
  *   the default, so a caller that does not know it reproduces the shipped look.
+ * @param {boolean} [strictKeyholeFade] - When true, do not apply the AIR
+ *   readability floor; the bracket follows the radial keyhole alpha exactly.
  * @returns {number} Paint alpha, 0-1.
  */
 export function detectionBracketAlpha(
   type,
   keyholeAlpha,
   outsideOpacity = AIRCRAFT_BRACKET_FLOOR_ANCHOR,
+  strictKeyholeFade = false,
 ) {
   const alpha = Math.max(0, Math.min(1, Number(keyholeAlpha) || 0));
+  if (strictKeyholeFade) return alpha;
   if (String(type || '').toUpperCase() !== 'AIR' || alpha <= 0) return alpha;
   return Math.max(aircraftBracketAlphaFloor(outsideOpacity), alpha);
 }
@@ -114,7 +98,7 @@ export function detectionHorizontalSector(screenX, viewportWidth) {
   return 'front';
 }
 
-export const VIEW_SCALE_BUDGETS = Object.freeze({
+const VIEW_SCALE_BUDGETS = Object.freeze({
   street: Object.freeze({ 0: 9, 25: 23, 50: 45, 75: 68, 100: 90 }),
   city: Object.freeze({ 0: 7, 25: 18, 50: 35, 75: 53, 100: 70 }),
   metro: Object.freeze({ 0: 6, 25: 14, 50: 28, 75: 41, 100: 55 }),

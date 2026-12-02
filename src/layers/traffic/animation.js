@@ -1,25 +1,52 @@
+import { DOT_FADE_MS } from './retention.js';
 import { flowBucket, flowSpeedScale } from '../../data/trafficFlowStyle.js';
-import { presetDotOutline } from '../../data/trafficPresetStyle.js';
-import * as Cesium from 'cesium';
+import { lerpInto } from '../../geo/vector.js';
+import { findFrame } from '../../render/rendererOf.js';
 import { queuePlatoons, locateAlongRoad } from '../../data/trafficQueue.js';
 import {
   SPEED_MPS,
   MAX_DOTS,
   JAM_DOT_FAR_SCALE,
-  JAM_DOT_DEPTH_PUNCH,
   CREEP_MOVE_MS,
   CREEP_STOP_MS,
   CREEP_BURST,
-  HEAT_JAM_BASE_ALPHA,
-  HEAT_JAM_PULSE_ALPHA,
 } from './policy.js';
 
-export function createAnimation({
-  state: layerState,
-  services,
-  parts,
-  source,
-}) {
+export function createAnimation({ state: layerState, services, parts }) {
+  /** The dots' point items, gathered once a frame for one upsert. */
+  const frameItems = [];
+
+  /**
+   * Send every dot's point item to the draw set: the set moves and
+   * restyles the points it has, and adds the new ones, in place.
+   */
+  function flushDots() {
+    const dots = layerState._dots;
+    frameItems.length = dots.length;
+    for (let i = 0; i < dots.length; i++) frameItems[i] = dots[i].point;
+    layerState._dotSet?.upsert(frameItems);
+  }
+
+  function syncRenderDemand() {
+    // Hidden dots (`dots` off) need no frames; lines need them only while
+    // the heat-line prototype's jam lines pulse.
+    const needed = Boolean(
+      layerState._enabled &&
+      ((layerState._showDots !== false && layerState._dots.length) ||
+        parts.rendering.heatPulsing?.()),
+    );
+    // Height easing only runs in a held frame. Settle it before releasing, so
+    // a population emptied mid-correction cannot report loading forever.
+    if (!needed && layerState._heightPending) parts.retention.finishHeights();
+    if (needed === Boolean(layerState._renderHeld)) return;
+    layerState._renderHeld = needed;
+    if (needed) {
+      layerState._lastAnimTime = 0;
+      services.render.holdContinuousRender('traffic');
+      findFrame(layerState._viewer)?.requestRender('traffic');
+    } else services.render.releaseContinuousRender('traffic');
+  }
+
   /**
    * Spawn animated dot primitives along a single road.
    *
@@ -27,7 +54,7 @@ export function createAnimation({
    * randomized speed (base +/-30%), and given a direction (alternating
    * forward/backward to simulate two-way traffic).
    *
-   * @param {{waypoints:Cesium.Cartesian3[], segmentDist:number[], type:string, coords:number[][]}} road
+   * @param {{waypoints:Array<{x:number, y:number, z:number}>, segmentDist:number[], type:string, coords:number[][]}} road
    *   Parsed road object with pre-computed waypoints.
    * @param {number} altitude      - Camera altitude (used if budgetCount is null).
    * @param {number|null} [budgetCount=null] - Pre-allocated dot count. Falls back
@@ -57,20 +84,8 @@ export function createAnimation({
       parts.style.baseDotSize(road.type, bucket) +
       (bucket === 'jam' ? 1 : 0) +
       parts.style.activeSizeDelta(bucket);
-    const flowColor = bucket ? layerState._activeBucketColors[bucket] : null;
     // Dark-halo outline under styled presets (null = shipped no-outline).
-    const outlineSpec =
-      bucket && layerState._presetDots === 'on'
-        ? presetDotOutline(layerState._stylePreset, bucket)
-        : null;
-    const outlineColor = outlineSpec
-      ? new Cesium.Color(
-          outlineSpec.rgba[0] / 255,
-          outlineSpec.rgba[1] / 255,
-          outlineSpec.rgba[2] / 255,
-          outlineSpec.rgba[3],
-        )
-      : null;
+    const outline = bucket ? parts.style.outlineOf(bucket) : null;
     const flowSpeed = flow ? flowSpeedScale(flow.level) : 1;
     const now = Date.now();
 
@@ -94,8 +109,9 @@ export function createAnimation({
       }
     }
 
+    const spawned = [];
     for (let i = 0; i < count; i++) {
-      if (layerState._dots.length >= MAX_DOTS) return;
+      if (layerState._dots.length >= MAX_DOTS) break;
 
       // Random start position: pick a random segment and offset within it —
       // unless this is a queued jam dot with a platoon placement.
@@ -121,47 +137,54 @@ export function createAnimation({
             ? 1
             : -1;
 
-      // Compute initial Cartesian3 position via linear interpolation
-      Cesium.Cartesian3.lerp(
-        road.waypoints[segIdx],
-        road.waypoints[segIdx + 1],
-        t,
-        layerState._scratchLerp,
-      );
-
-      // Jam-viz density prototype: jam dots stay visible at city scale — a
-      // longer depth-test punch-through (single-sample road heights sit under
-      // the mesh at oblique views) and a higher far-scale floor. Sim dots and
-      // other buckets keep the shipped values.
+      // Grounded traffic respects building/terrain occlusion. The former
+      // depth override made distant roads look like vehicles crossing roofs.
       const jamProminent = bucket === 'jam' && parts.style.jamDensityOn();
-      const point = layerState._pointCollection.add({
-        position: Cesium.Cartesian3.clone(layerState._scratchLerp),
+      const id = layerState._nextDotId++;
+      // The dot's point item, kept and changed in place: its draw id stays
+      // while the dot's vehicle identity (`id`) is renewed at each recycle.
+      const point = {
+        id: `dot:${id}`,
+        // Its initial position, by linear interpolation.
+        pos: lerpInto(road.waypoints[segIdx], road.waypoints[segIdx + 1], t, {
+          x: 0,
+          y: 0,
+          z: 0,
+        }),
         pixelSize,
         // No flow data → today's exact simulated white.
-        color: flowColor || Cesium.Color.WHITE.withAlpha(0.85),
-        scaleByDistance: new Cesium.NearFarScalar(
-          100,
-          1.5,
-          layerState._fadeScaleFar,
-          jamProminent ? JAM_DOT_FAR_SCALE : 0.3,
-        ),
-        translucencyByDistance: new Cesium.NearFarScalar(
-          100,
-          1.0,
-          layerState._fadeTransFar,
-          0.0,
-        ),
-        // visible through tiles only when very close (jam: city-scale punch)
-        disableDepthTestDistance: jamProminent ? JAM_DOT_DEPTH_PUNCH : 2000,
-        // Preset dark halo (spread only when present — the keyless/normal
-        // path passes the exact shipped option set).
-        ...(outlineSpec
-          ? { outlineColor, outlineWidth: outlineSpec.width }
-          : {}),
-      });
+        color: parts.style.dotColor(bucket),
+        // Frozen, as the colours are: the draw port then tells them
+        // unchanged by identity when the dots move each frame.
+        scaleByDistance: Object.freeze({
+          near: 100,
+          nearValue: 1.5,
+          far: layerState._fadeScaleFar,
+          farValue: jamProminent ? JAM_DOT_FAR_SCALE : 0.3,
+        }),
+        fadeByDistance: Object.freeze({
+          near: 100,
+          nearValue: 1.0,
+          far: layerState._fadeTransFar,
+          farValue: 0.0,
+        }),
+        // Respect the sampled mesh at every viewing distance.
+        disableDepthTest: 0,
+        // Preset dark halo (only when present — the keyless/normal path
+        // passes the shipped look).
+        ...outline,
+      };
+      spawned.push(point);
       layerState._bucketCounts[bucket || 'sim'] += 1;
 
+      layerState._motion.added++;
       layerState._dots.push({
+        id,
+        index: layerState._dots.length,
+        born: now,
+        retiring: 0,
+        nominalSize: pixelSize,
+        recycle: false,
         point,
         road,
         bucket, // flow bucket at spawn (null = sim) — drives preset restyle/pulse
@@ -182,17 +205,20 @@ export function createAnimation({
             : null,
       });
     }
+    // Drawn at once, as they join; each frame moves them on.
+    if (spawned.length) layerState._dotSet?.upsert(spawned);
+    syncRenderDemand();
   }
 
   /**
    * Per-frame animation callback registered on `scene.preRender`.
    *
    * For every active dot:
-   *  1. Skip if currently paused by a simulated stop-light.
+   *  1. Ease heights and fade arrivals/departures, including paused dots.
    *  2. Convert speed (m/s) to a parametric t-delta relative to the current
    *     segment's Cartesian distance.
    *  3. Advance t in the dot's travel direction, handling segment boundary
-   *     crossings and end-of-road reversals.
+   *     crossings and faded end-of-road departures.
    *  4. Linearly interpolate between the two bounding waypoints and update the
    *     point primitive's position.
    *
@@ -200,6 +226,8 @@ export function createAnimation({
    */
 
   function animate() {
+    syncRenderDemand();
+    if (!layerState._renderHeld) return;
     const now = Date.now();
     // Delta time in seconds, capped to avoid jumps when returning from background tab
     const dt = layerState._lastAnimTime
@@ -207,74 +235,89 @@ export function createAnimation({
       : 0.016;
     layerState._lastAnimTime = now;
 
+    parts.retention.easeHeights(dt);
     for (let i = 0; i < layerState._dots.length; i++) {
       const dot = layerState._dots[i];
-
-      // Simulated stop-light pause — skip movement while timer is active
-      if (now < dot.stoppedUntil) continue;
+      if (dot.recycle) {
+        // A road-end departure is a new simulated vehicle at the entry, never
+        // a teleport attributed to the departed vehicle's stable identity.
+        dot.id = layerState._nextDotId++;
+        dot.segIdx = dot.direction > 0 ? 0 : dot.numSegments - 1;
+        dot.t = dot.direction > 0 ? 0 : 1;
+        dot.born = now;
+        dot.recycle = false;
+        layerState._motion.recycled++;
+      }
+      const remaining =
+        dot.direction > 0
+          ? dot.segIdx === dot.numSegments - 1
+            ? (1 - dot.t) * dot.segmentDist[dot.segIdx]
+            : Infinity
+          : dot.segIdx === 0
+            ? dot.t * dot.segmentDist[0]
+            : Infinity;
+      const endpointFade = Math.min(1, remaining / Math.max(1, dot.mps * 0.25));
+      dot.point.pixelSize =
+        dot.nominalSize *
+        Math.max(
+          0,
+          Math.min(
+            1,
+            (now - dot.born) / DOT_FADE_MS,
+            dot.retiring ? 1 - (now - dot.retiring) / DOT_FADE_MS : 1,
+            endpointFade,
+          ),
+        );
 
       // Stop-and-go creep (jam-viz density prototype, live jam dots only):
       // alternate short forward bursts with stops. The burst multiplier keeps
       // the long-run average near the honest TomTom crawl speed.
-      let burst = 1;
+      let burst = now < dot.stoppedUntil ? 0 : 1;
       if (dot.creep) {
         if (now >= dot.creep.until) {
           dot.creep.moving = !dot.creep.moving;
           const [lo, hi] = dot.creep.moving ? CREEP_MOVE_MS : CREEP_STOP_MS;
           dot.creep.until = now + lo + Math.random() * (hi - lo);
         }
-        if (!dot.creep.moving) continue;
-        burst = CREEP_BURST;
+        if (!dot.creep.moving) burst = 0;
+        else burst *= CREEP_BURST;
       }
 
-      // Convert m/s speed to parametric t-delta for the current segment length
-      const segLen = dot.segmentDist[dot.segIdx] || 1;
-      const tDelta = (dot.mps * burst * dt) / segLen;
-
-      // Advance parametric position along the road in the current direction
-      dot.t += tDelta * dot.direction;
-
-      // Handle forward segment boundary crossing (t >= 1.0)
-      if (dot.t >= 1.0) {
-        dot.t -= 1.0;
-        dot.segIdx++;
-        if (dot.segIdx >= dot.numSegments) {
-          // End of road: recycle to the road's entry with a small stagger —
-          // cars don't reverse at the end of a street (field-test round 1).
-          // Direction is preserved, so one-way flow stays legal.
-          dot.segIdx = 0;
-          dot.t = Math.random() * 0.3;
+      // Carry metres across bends, not a t fraction from a differently sized
+      // segment. Short segments cannot turn a slow car into a large jump.
+      let travel = dot.mps * burst * dt;
+      while (travel > 0) {
+        const length = Math.max(0.001, dot.segmentDist[dot.segIdx]);
+        const available = (dot.direction > 0 ? 1 - dot.t : dot.t) * length;
+        if (travel < available) {
+          dot.t += (travel / length) * dot.direction;
+          break;
         }
-        maybeStopLight(dot, now);
-      } else if (dot.t <= 0.0) {
-        // Handle backward segment boundary crossing (t <= 0.0)
-        dot.t += 1.0;
-        dot.segIdx--;
-        if (dot.segIdx < 0) {
-          // Start of road (traveling backward): recycle to the far end.
-          dot.segIdx = dot.numSegments - 1;
-          dot.t = 1.0 - Math.random() * 0.3;
+        travel -= available;
+        const next = dot.segIdx + dot.direction;
+        if (next < 0 || next >= dot.numSegments) {
+          dot.t = dot.direction > 0 ? 1 : 0;
+          dot.point.pixelSize = 0;
+          dot.recycle = true;
+          break;
         }
+        dot.segIdx = next;
+        dot.t = dot.direction > 0 ? 0 : 1;
         maybeStopLight(dot, now);
+        if (now < dot.stoppedUntil) break;
       }
 
-      // Lerp between pre-computed Cartesian3 waypoints (no trig needed).
-      // Pass the scratch directly: PointPrimitive's position setter clones the
-      // value into its own storage (and skips the VBO dirty flag when equal), so
-      // the extra defensive clone here allocated 360–720k Cartesian3/s of pure
-      // garbage across 6000 dots. (perf item 5)
+      // Lerp between pre-computed ECEF waypoints (no trig needed), into the
+      // point item's own position: the draw set copies it.
       const a = dot.waypoints[dot.segIdx];
       const b = dot.waypoints[dot.segIdx + 1];
-      Cesium.Cartesian3.lerp(a, b, dot.t, layerState._scratchLerp);
-      dot.point.position = layerState._scratchLerp;
+      lerpInto(a, b, dot.t, dot.point.pos);
     }
+    flushDots();
 
-    // Jam heat-lines throb (~1.6 s period) — one shared material uniform for
-    // the whole jam batch, no geometry rebuild. Null outside live heatline mode.
-    if (layerState._heatJamPrim?.appearance) {
-      layerState._heatJamPrim.appearance.material.uniforms.color.alpha =
-        HEAT_JAM_BASE_ALPHA + HEAT_JAM_PULSE_ALPHA * Math.sin(now / 260);
-    }
+    // Jam heat-lines throb (~1.6 s period); none outside live heatline mode,
+    // and the steady flow lines (`lines` toggle) never pulse.
+    parts.rendering.pulseHeatLines?.(now);
 
     layerState._animFrame++;
   }
@@ -302,13 +345,21 @@ export function createAnimation({
   /** Remove all point primitives and reset dot/road arrays and counters. */
 
   function clearDots() {
-    if (layerState._pointCollection) layerState._pointCollection.removeAll();
+    parts.retention.clear();
+    if (layerState._dots.length) layerState._motion.rebuilds++;
+    layerState._dotSet?.clear();
     parts.rendering.removeHeatLines();
     layerState._dots = [];
     layerState._roads = [];
     layerState._count = 0;
     layerState._bucketCounts = { free: 0, slow: 0, jam: 0, sim: 0 };
     layerState._closedRoads = 0;
+    syncRenderDemand();
   }
-  return { spawnDotsForRoad, animate, maybeStopLight, clearDots };
+  return {
+    spawnDotsForRoad,
+    animate,
+    clearDots,
+    syncRenderDemand,
+  };
 }

@@ -1,25 +1,38 @@
-import * as Cesium from 'cesium';
-import { isPointerFree } from '../../data/inputOwnership.js';
+import { isFollowing } from '../../data/followed.js';
+import { inputFor } from '../../input/dispatcher.js';
+import { isUnderOtherCard } from '../../data/pickRegistry.js';
+import { distance, fromDegrees } from '../../geo/index.js';
 import {
   LAYER_ID,
   MAX_VIEWPORT_DEGREES,
   MAX_RENDERED,
   ALPR_COLOR,
   ALPR_SELECTED_COLOR,
-  MARKER_ICON_SIZE,
   SELECTED_MARKER_ICON_SIZE,
-  CREDIT_DISPLAY_MS,
+  MARKER_FLOOR_LIFT_M,
 } from './policy.js';
-import { boxContains } from './model.js';
+import { boxContains, nearestToCentre } from './model.js';
+import { msg } from '../../i18n/index.js';
+import { createAlprFloorResolver } from './floors.js';
 import { createAlprOverlay } from './overlay.js';
+import { lookupAlprModelSpec } from './modelSpecs.js';
+import { specSummary } from '../cctv/modelSpecs.js';
 import {
-  MARKER_IMAGE,
-  SELECTED_IMAGE,
   alprDisplayId,
   alprLabelDetails,
-  directionWedgePositions,
   validAlprGroundHeight,
 } from './visuals.js';
+import { entityRecord, readEntityRecord } from '../../data/entityRecords.js';
+import { alprIconPosition, alprMarkers } from './markerState.js';
+import { horizonFrom } from '../../geo/horizon.js';
+import { cameraOf, canvasOf, findQuery } from '../../render/rendererOf.js';
+import { groundAtViewCentre } from '../../render/viewCentre.js';
+
+/** A `#rrggbb` colour as `rgb(r,g,b)`, the form the readout card has always had. */
+function cssRgb(hex) {
+  const n = Number.parseInt(hex.slice(1), 16);
+  return `rgb(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255})`;
+}
 
 export function createAlprPresentation({ state, services, source }) {
   const { governorRequestRender } = services.render;
@@ -32,58 +45,230 @@ export function createAlprPresentation({ state, services, source }) {
   } = services.context;
 
   const { cachedGroundFloor } = services.groundFloor;
-  const overlay = createAlprOverlay({ state, services });
+  const markers = state.markers;
+  const overlay = createAlprOverlay({
+    state,
+    services,
+    onSurfaceChange: refreshMarkerPlacements,
+  });
   let visibleRecords = [];
   let selectionStartedAt = 0;
+  /** Markers still clamped while their floor cell resolves (id -> carrier). */
+  const clampedMarkers = new Map();
+  let floorResolve = null;
+  const floors = createAlprFloorResolver(services.groundFloor);
 
-  function updateAppearance(entity, selected) {
-    const color = Cesium.Color.fromCssColorString(
-      selected ? ALPR_SELECTED_COLOR : ALPR_COLOR,
+  /** Heights under a camera now, through the renderer's query port. */
+  function heightNow(record, against) {
+    const query = findQuery(state.viewer);
+    if (!query) return null;
+    const point = { lon: record.longitude, lat: record.latitude };
+    // A miss is tiles still streaming. The markers are no ground: the
+    // height sees through them.
+    return against === 'terrain'
+      ? query.sampleHeightNow(point, { against: 'terrain' })
+      : query.sampleHeightNow(point, { exclude: [markers.icons?.id] });
+  }
+
+  /**
+   * The ground under a camera: the rendered surface, else the terrain,
+   * else the cached floor; null when none is plausible.
+   */
+  function groundHeight(record) {
+    let height = heightNow(record);
+    if (!validAlprGroundHeight(height)) height = heightNow(record, 'terrain');
+    if (!validAlprGroundHeight(height))
+      height = cachedGroundFloor(record.latitude, record.longitude);
+    return validAlprGroundHeight(height) ? height : null;
+  }
+
+  /**
+   * Marker placement from the cached ground floor (validated mesh or DEM, the
+   * ellipsoidal datum every layer shares). Ground clamping on photoreal tiles
+   * re-samples every clamped marker whenever a tile streams in, which made a
+   * whole-city view stutter while zooming, so it is only the placeholder for
+   * a cell that has not resolved yet.
+   * @param {{latitude:number, longitude:number}} record Camera.
+   * @returns {{position: {x:number, y:number, z:number}, clamped: boolean}} Placement.
+   */
+  function markerPlacement(record) {
+    const floor = cachedGroundFloor(record.latitude, record.longitude);
+    const clamped = !validAlprGroundHeight(floor);
+    return {
+      clamped,
+      position: fromDegrees(
+        record.longitude,
+        record.latitude,
+        clamped ? 0 : floor + MARKER_FLOOR_LIFT_M,
+      ),
+    };
+  }
+
+  /** Records the current view would display (viewport box, nearest first when capped). */
+  function viewRecords(records) {
+    const box = viewportBox(state.viewer);
+    if (!box) return { box, visible: [], capped: false };
+    let visible = records.filter((record) =>
+      boxContains(box, {
+        south: record.latitude,
+        north: record.latitude,
+        west: record.longitude,
+        east: record.longitude,
+      }),
     );
-    entity.billboard.image = selected ? SELECTED_IMAGE : MARKER_IMAGE;
-    entity.billboard.width = entity.billboard.height = selected
-      ? SELECTED_MARKER_ICON_SIZE
-      : MARKER_ICON_SIZE;
-    if (entity.polyline) {
-      entity.polyline.width = selected ? 3 : 1.75;
-      entity.polyline.material = color.withAlpha(selected ? 0.98 : 0.82);
-    }
-    if (entity.polygon)
-      entity.polygon.material = color.withAlpha(selected ? 0.8 : 0.2);
-    if (entity.gevLabelModel) {
-      entity.gevLabelModel.accent = color.toCssColorString();
-      entity.gevLabelModel.leaderAnimationStartedAt = selected
-        ? selectionStartedAt
-        : 0;
+    const capped = visible.length > MAX_RENDERED;
+    if (capped) visible = nearestToCentre(visible, box, MAX_RENDERED);
+    return { box, visible, capped };
+  }
+
+  /**
+   * Resolve the floor cells of the records this view will display, waiting at
+   * most the ground service's bounded deadline. Never throws.
+   * @param {Array<object>} records Candidate records.
+   * @returns {Promise<void>}
+   */
+  async function prepareFloors(records) {
+    const resolve = services.groundFloor.resolveGroundFloorCells;
+    if (typeof resolve !== 'function') return;
+    const cold = viewRecords(records)
+      .visible.filter(
+        (record) =>
+          !validAlprGroundHeight(
+            cachedGroundFloor(record.latitude, record.longitude),
+          ),
+      )
+      .map((record) => ({ lat: record.latitude, lon: record.longitude }));
+    if (!cold.length) return;
+    try {
+      await floors.prepare(cold);
+    } catch {
+      /* markers fall back to clamping until their floors resolve */
     }
   }
 
-  function markerColor() {
-    return Cesium.Color.fromCssColorString(ALPR_COLOR);
+  /**
+   * Loaded cameras that project inside the canvas and in front of the globe.
+   * "Nearby" spans twice the camera-to-ground range, so a view can hold
+   * cameras while none is on screen; the row then says so rather than
+   * leaving the user to wait for markers. Runs once per render pass.
+   * @returns {number|null} Count, or null without a scene to project into.
+   */
+  function countOnScreen() {
+    const canvas = canvasOf(state.viewer);
+    const width = canvas?.clientWidth || canvas?.width;
+    const height = canvas?.clientHeight || canvas?.height;
+    const query = findQuery(state.viewer);
+    if (!query || !width || !height) return null;
+    let count = 0;
+    try {
+      const horizon = horizonFrom(cameraOf(state.viewer).pose().position);
+      for (const carrier of markers.values()) {
+        const position = alprIconPosition(carrier);
+        if (!position || !horizon.isPointVisible(position)) continue;
+        const point = query.project(position);
+        if (
+          point &&
+          point.x >= 0 &&
+          point.x <= width &&
+          point.y >= 0 &&
+          point.y <= height
+        )
+          count += 1;
+      }
+    } catch {
+      // A scene without a usable frame (startup, teardown) cannot answer.
+      return null;
+    }
+    return count;
+  }
+
+  /** Write a marker's native placement; the canvas anchor is left alone. */
+  function setMarkerPosition(carrier, position, clamped) {
+    const marker = alprMarkers.write(carrier);
+    marker.position = position;
+    marker.clamped = clamped;
+    markers.changed(carrier);
+  }
+
+  /** Refresh all native placements, including those under canvas badges. */
+  function refreshMarkerPlacements() {
+    if (!state.enabled || !markers.icons) return;
+    clampedMarkers.clear();
+    for (const carrier of markers.values()) {
+      const { position, clamped } = markerPlacement(
+        alprMarkers.read(carrier)?.record,
+      );
+      setMarkerPosition(carrier, position, clamped);
+      if (clamped) clampedMarkers.set(carrier.id, carrier);
+    }
+    markers.flush();
+    resolveClampedFloors();
+    governorRequestRender('alpr-surface');
+  }
+
+  /** Resolve floors for clamped markers once, then place them in place. */
+  function resolveClampedFloors() {
+    const resolve = services.groundFloor.resolveGroundFloorCells;
+    if (floorResolve || !clampedMarkers.size || typeof resolve !== 'function')
+      return;
+    const batch = [...clampedMarkers.values()];
+    const request = Promise.resolve(
+      floors.resolve(
+        batch.map((carrier) => {
+          const { record } = alprMarkers.read(carrier);
+          return { lat: record.latitude, lon: record.longitude };
+        }),
+      ),
+    )
+      .catch(() => {})
+      .then(() => {
+        if (floorResolve !== request) return;
+        floorResolve = null;
+        if (!state.enabled || !markers.icons) return;
+        let moved = false;
+        for (const carrier of batch) {
+          if (clampedMarkers.get(carrier.id) !== carrier) continue;
+          clampedMarkers.delete(carrier.id);
+          const { position, clamped } = markerPlacement(
+            alprMarkers.read(carrier)?.record,
+          );
+          if (clamped) continue;
+          setMarkerPosition(carrier, position, false);
+          moved = true;
+        }
+        markers.flush();
+        if (moved) governorRequestRender('alpr-floor');
+        // Cells that never resolved stay clamped; later renders retry them.
+      });
+    floorResolve = request;
+  }
+
+  function updateAppearance(carrier, selected) {
+    alprMarkers.write(carrier).selected = selected;
+    markers.changed(carrier);
+    const labelModel = readEntityRecord(carrier)?.labelModel;
+    if (labelModel) {
+      labelModel.accent = cssRgb(selected ? ALPR_SELECTED_COLOR : ALPR_COLOR);
+      labelModel.leaderAnimationStartedAt = selected ? selectionStartedAt : 0;
+    }
   }
 
   // The horizon rectangle is unstable during low-angle orbits and can exclude
   // the ground point in the center of the screen. Bound nearby coverage around
   // that point instead; the camera-to-ground range keeps zoom-out queries capped.
   function viewportBox(viewer) {
-    const camera = viewer?.camera;
-    const canvas = viewer?.scene.canvas;
-    if (typeof camera?.pickEllipsoid === 'function' && canvas) {
-      const width = canvas.clientWidth || canvas.width;
-      const height = canvas.clientHeight || canvas.height;
-      if (!width || !height) return null;
-      const focus = camera.pickEllipsoid(
-        new Cesium.Cartesian2(width / 2, height / 2),
-        viewer.scene.globe.ellipsoid,
-      );
-      if (!focus) return null;
-      const location = Cesium.Cartographic.fromCartesian(focus);
-      const range = Cesium.Cartesian3.distance(camera.positionWC, focus);
+    if (
+      typeof findQuery(viewer)?.pickEllipsoid === 'function' &&
+      canvasOf(viewer)
+    ) {
+      const ground = groundAtViewCentre(viewer);
+      if (!ground) return null;
+      const range = distance(cameraOf(viewer).pose().position, ground.position);
       const radius = Math.max(1000, 2 * range);
-      const latitude = Cesium.Math.toDegrees(location.latitude);
-      const longitude = Cesium.Math.toDegrees(location.longitude);
+      const latitude = ground.lat;
+      const longitude = ground.lon;
       const latSpan = radius / 111000;
-      const lonSpan = latSpan / Math.cos(location.latitude);
+      const lonSpan = latSpan / Math.cos((latitude * Math.PI) / 180);
       if (
         !Number.isFinite(latSpan + lonSpan) ||
         2 * Math.max(latSpan, lonSpan) > MAX_VIEWPORT_DEGREES ||
@@ -99,14 +284,9 @@ export function createAlprPresentation({ state, services, source }) {
       };
     }
     // Rectangle-only viewers retain the same bounded-area contract.
-    const rectangle = viewer?.camera?.computeViewRectangle(
-      viewer.scene.globe.ellipsoid,
-    );
+    const rectangle = viewer ? cameraOf(viewer).viewRectangle() : null;
     if (!rectangle) return null;
-    const south = Cesium.Math.toDegrees(rectangle.south);
-    const north = Cesium.Math.toDegrees(rectangle.north);
-    const west = Cesium.Math.toDegrees(rectangle.west);
-    const east = Cesium.Math.toDegrees(rectangle.east);
+    const { south, north, west, east } = rectangle;
     if (
       !Number.isFinite(south + north + west + east) ||
       east <= west ||
@@ -118,43 +298,21 @@ export function createAlprPresentation({ state, services, source }) {
   }
 
   function clearRendered() {
+    floors.cancel();
+    floorResolve = null;
     overlay.clear();
     visibleRecords = [];
-    if (state.dataSource?.entities) state.dataSource.entities.removeAll();
+    clampedMarkers.clear();
+    markers.clear();
     removeEntityContextsForLayer(LAYER_ID);
-  }
-
-  function hideOnMapCredit() {
-    clearTimeout(state.creditTimer);
-    state.creditTimer = null;
-    if (state.credit)
-      state.viewer?.creditDisplay?.removeStaticCredit(state.credit);
-    governorRequestRender('alpr-credit');
-  }
-
-  function presentOnMapCredit() {
-    if (!state.enabled || state.creditPresented || !state.credit) return;
-    state.creditPresented = true;
-    state.viewer.creditDisplay?.addStaticCredit(state.credit);
-    state.creditTimer = setTimeout(hideOnMapCredit, CREDIT_DISPLAY_MS);
-    governorRequestRender('alpr-credit');
   }
 
   function renderRecords() {
     const selectedContext = getSelectedEntityContext();
-    const box = viewportBox(state.viewer);
-    const visible = box
-      ? state.records
-          .filter((record) =>
-            boxContains(box, {
-              south: record.latitude,
-              north: record.latitude,
-              west: record.longitude,
-              east: record.longitude,
-            }),
-          )
-          .slice(0, MAX_RENDERED)
-      : [];
+    // Over the render cap, keep the cameras nearest the view centre and say
+    // coverage is limited rather than dropping an arbitrary subset.
+    const { visible, capped } = viewRecords(state.records);
+    state.renderSaturated = capped;
     visibleRecords = visible;
     // A refresh may retain its own selection, never reclaim one cleared or
     // replaced by an aircraft, another layer, or a voice action.
@@ -168,86 +326,69 @@ export function createAlprPresentation({ state, services, source }) {
     }
     governorRequestRender('alpr-render');
     const visibleIds = new Set(visible.map((record) => record.id));
-    for (const entity of [...state.dataSource.entities.values]) {
-      if (!visibleIds.has(entity.id)) state.dataSource.entities.remove(entity);
+    let changed = false;
+    const gone = [];
+    for (const carrier of markers.values())
+      if (!visibleIds.has(carrier.id)) gone.push(carrier.id);
+    if (gone.length) {
+      markers.remove(gone);
+      for (const id of gone) clampedMarkers.delete(id);
+      changed = true;
     }
     removeEntityContextsForLayer(LAYER_ID, { retainIds: visibleIds });
     for (const record of visible) {
-      const existing = state.dataSource.entities.getById(record.id);
-      if (existing?.gevAlprRecord === record) {
+      const existing = markers.get(record.id);
+      if (alprMarkers.read(existing)?.record === record) {
         updateAppearance(existing, record.id === state.selectedId);
         continue;
       }
-      const color = markerColor();
       const selected = record.id === state.selectedId;
-      const position = Cesium.Cartesian3.fromDegrees(
-        record.longitude,
-        record.latitude,
-      );
-      const entityDef = {
-        id: record.id,
-        position,
-        billboard: {
-          image: selected ? SELECTED_IMAGE : MARKER_IMAGE,
-          width: selected ? SELECTED_MARKER_ICON_SIZE : MARKER_ICON_SIZE,
-          height: selected ? SELECTED_MARKER_ICON_SIZE : MARKER_ICON_SIZE,
-          heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
-          scaleByDistance: new Cesium.NearFarScalar(350, 1.15, 4_000_000, 0.48),
-        },
-      };
-      const wedge = directionWedgePositions(record);
-      if (wedge) {
-        entityDef.polyline = {
-          positions: [wedge[1], position, wedge[2]],
-          width: selected ? 3 : 1.75,
-          material: color.withAlpha(0.82),
-          clampToGround: true,
-        };
-        entityDef.polygon = {
-          hierarchy: wedge,
-          material: color.withAlpha(0.2),
-          height: 0,
-          heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
-          classificationType: Cesium.ClassificationType.BOTH,
-        };
+      const { position, clamped } = markerPlacement(record);
+      // Direction wedges are painted by the overlay for the nearest cameras.
+      // Native ground-clamped wedges (a ground polyline plus a classification
+      // polygon per camera) cost ~40 ms per frame for 200 downtown cameras on
+      // photoreal tiles, so markers stay icons only.
+      let carrier = existing;
+      // Keep the marker and its icon while its geometry is unchanged.
+      // Updating metadata must not rebuild the marker.
+      const previous = alprMarkers.read(carrier)?.record;
+      if (!carrier) {
+        carrier = markers.add(record.id);
+        changed = true;
       }
-      let entity = existing;
-      // Keep the Cesium entity and its ground-clamping subscription while its
-      // geometry is unchanged. Updating metadata must not rebuild the marker.
-      const previous = entity?.gevAlprRecord;
-      if (!entity) entity = state.dataSource.entities.add(entityDef);
-      else {
+      const marker = alprMarkers.write(carrier);
+      if (!existing) {
+        marker.position = position;
+        marker.clamped = clamped;
+      } else {
         if (
           previous.latitude !== record.latitude ||
           previous.longitude !== record.longitude
         ) {
-          entity.position = position;
-          entity.gevAlprCanvasPosition = null;
-          entity.gevAlprDisplayPosition = null;
+          setMarkerPosition(carrier, position, clamped);
+          marker.canvasPosition = null;
+          marker.displayPosition = null;
         }
         if (
           previous.latitude !== record.latitude ||
           previous.longitude !== record.longitude ||
           previous.directionDeg !== record.directionDeg
         ) {
-          entity.polyline = entityDef.polyline;
-          entity.polygon = entityDef.polygon;
-          entity.gevAlprCanvasPosition = null;
-          entity.gevAlprWedge = null;
+          marker.canvasPosition = null;
+          marker.wedge = null;
         }
       }
-      entity.gevAlprRecord = record;
-      entity.gevTrackedId = record.id;
+      marker.record = record;
+      entityRecord(carrier).trackedId = record.id;
       // The mapped camera datum has no elevation; it is not the clamped marker's
       // visual anchor. Only the selected marker samples the rendered surface,
-      // at most once per second, through Cesium's public height APIs.
-      entity.gevAlprDisplayPosition ??= null;
-      entity.gevDisplayPosition = () => entity.gevAlprDisplayPosition;
-      entity.gevLabelModel = {
+      // at most once per second, through the renderer's height queries.
+      marker.displayPosition ??= null;
+      entityRecord(carrier).displayPosition = () => marker.displayPosition;
+      entityRecord(carrier).labelModel = {
         title: alprDisplayId(record),
         details: alprLabelDetails(record, source),
-        accent: color.toCssColorString(),
+        accent: cssRgb(ALPR_COLOR),
         cardStyle: 'tactical',
         selected: true,
         leaderStyle: 'elbow',
@@ -257,20 +398,25 @@ export function createAlprPresentation({ state, services, source }) {
         anchorRadiusPx: SELECTED_MARKER_ICON_SIZE / 2,
         anchorRadiusScale: null,
       };
-      updateAppearance(entity, selected);
-      registerEntityContext(entity, {
+      updateAppearance(carrier, selected);
+      registerEntityContext(carrier, {
         id: record.id,
         layerId: LAYER_ID,
-        dataSource: state.dataSource,
+        // Hidden with the layer: the context store reads its `show`.
+        dataSource: markers.icons,
         layerName: 'ALPR Cameras',
         source:
           source.attribution?.description || source.label || 'Camera source',
-        label: 'ALPR camera',
+        label: msg('ALPR camera'),
         latitude: record.latitude,
         longitude: record.longitude,
         properties: {
           operator: record.operator,
           manufacturer: record.manufacturer,
+          spec:
+            specSummary(
+              lookupAlprModelSpec(record.model, record.manufacturer),
+            ) || null,
           cameraType: record.cameraType,
           zone: record.zone,
           directionDeg: record.directionDeg,
@@ -281,95 +427,82 @@ export function createAlprPresentation({ state, services, source }) {
         },
       });
     }
-    const selectedEntity = state.selectedId
-      ? state.dataSource.entities.getById(state.selectedId)
+    if (changed) state.renderRevision += 1;
+    state.onScreen = countOnScreen();
+    for (const carrier of markers.values())
+      if (alprMarkers.read(carrier)?.clamped)
+        clampedMarkers.set(carrier.id, carrier);
+    resolveClampedFloors();
+    const selectedCarrier = state.selectedId
+      ? markers.get(state.selectedId)
       : null;
-    if (!selectedEntity) state.selectedId = null;
+    if (!selectedCarrier) state.selectedId = null;
     updateSelectedAnchor();
     overlay.sync(visible);
-    if (selectedEntity) services.overlays?.refreshReadout?.(selectedEntity);
-    // Start only when mapped data is actually displayed, not while an upstream
-    // request or a zoom-in prompt could consume the five-second introduction.
-    if (visible.length) presentOnMapCredit();
+    markers.flush();
+    if (selectedCarrier) services.overlays?.refreshReadout?.(selectedCarrier);
   }
 
   function focusNearest() {
-    const camera = state.viewer?.camera;
-    if (!state.enabled || !camera?.positionWC || state.viewer.trackedEntity)
+    if (!state.enabled || !state.viewer || isFollowing(state.viewer))
       return false;
+    const port = cameraOf(state.viewer);
+    const eye = port.pose().position;
     let nearest = null,
-      distance = Infinity;
-    for (const entity of state.dataSource.entities.values) {
-      const position = entity.position.getValue(Cesium.JulianDate.now());
-      const candidate = Cesium.Cartesian3.distanceSquared(
-        camera.positionWC,
-        position,
-      );
-      if (candidate < distance) {
-        nearest = entity;
-        distance = candidate;
+      best = Infinity;
+    for (const carrier of markers.values()) {
+      const position = alprIconPosition(carrier);
+      if (!position) continue;
+      const candidate = distance(eye, position);
+      if (candidate < best) {
+        nearest = carrier;
+        best = candidate;
       }
     }
     if (!nearest) return false;
     const record = state.recordById.get(nearest.id);
-    const location = Cesium.Cartographic.fromDegrees(
-      record.longitude,
-      record.latitude,
-    );
-    let height;
-    if (state.viewer.scene.sampleHeightSupported) {
-      try {
-        height = state.viewer.scene.sampleHeight(location, [nearest]);
-      } catch {
-        /* tiles may still be streaming */
-      }
-    }
-    if (!validAlprGroundHeight(height) && state.viewer.scene.globe.show)
-      height = state.viewer.scene.globe.getHeight?.(location);
-    if (!validAlprGroundHeight(height))
-      height = cachedGroundFloor(record.latitude, record.longitude);
-    const center = Cesium.Cartesian3.fromDegrees(
-      record.longitude,
-      record.latitude,
-      validAlprGroundHeight(height) ? height : 0,
-    );
+    const height = groundHeight(record);
+    const center = fromDegrees(record.longitude, record.latitude, height ?? 0);
     if (!selectRecord(nearest.id)) return false;
-    camera.flyToBoundingSphere(new Cesium.BoundingSphere(center, 30), {
-      duration: 1.2,
-      offset: new Cesium.HeadingPitchRange(
-        camera.heading || 0,
-        -Math.PI / 4,
-        800,
-      ),
-    });
+    port.flyToBounds(
+      { center, radius: 30 },
+      {
+        durationS: 1.2,
+        offset: {
+          heading: port.pose().heading || 0,
+          pitch: -Math.PI / 4,
+          range: 800,
+        },
+      },
+    );
     governorRequestRender('alpr-focus');
     return true;
   }
 
   function selectRecord(id) {
-    const entity = state.dataSource?.entities.getById(id);
-    if (!entity || !state.recordById.has(id)) return false;
+    const carrier = markers.get(id);
+    if (!carrier || !state.recordById.has(id)) return false;
     clearSelection();
     state.selectedId = id;
     selectionStartedAt = globalThis.performance?.now?.() ?? Date.now();
-    updateAppearance(entity, true);
+    updateAppearance(carrier, true);
     state.lastAnchorSampleAt = 0;
-    selectEntityContext(entity);
+    selectEntityContext(carrier);
     updateSelectedAnchor();
     overlay.sync(visibleRecords);
+    markers.flush();
     governorRequestRender('alpr-selection');
     return true;
   }
 
   function clearSelection() {
-    const entity = state.selectedId
-      ? state.dataSource?.entities.getById(state.selectedId)
-      : null;
+    const carrier = state.selectedId ? markers.get(state.selectedId) : null;
     const record = state.recordById.get(state.selectedId);
-    if (entity && record) updateAppearance(entity, false);
+    if (carrier && record) updateAppearance(carrier, false);
     state.selectedId = null;
     selectionStartedAt = 0;
     overlay.sync(visibleRecords);
+    markers.flush();
     clearSelectedEntityContextForLayer(LAYER_ID);
     governorRequestRender('alpr-selection');
   }
@@ -381,60 +514,38 @@ export function createAlprPresentation({ state, services, source }) {
       clearSelection();
       return;
     }
-    const entity = state.dataSource?.entities.getById(state.selectedId);
+    const carrier = markers.get(state.selectedId);
     const record = state.recordById.get(state.selectedId);
-    if (entity?.gevAlprCanvasPosition) {
-      entity.gevAlprDisplayPosition = entity.gevAlprCanvasPosition;
+    const marker = alprMarkers.read(carrier);
+    if (marker?.canvasPosition) {
+      marker.displayPosition = marker.canvasPosition;
       return;
     }
-    if (!entity || !record || Date.now() - state.lastAnchorSampleAt < 1000)
+    if (!carrier || !record || Date.now() - state.lastAnchorSampleAt < 1000)
       return;
     state.lastAnchorSampleAt = Date.now();
-    const scene = state.viewer.scene;
-    const location = Cesium.Cartographic.fromDegrees(
-      record.longitude,
-      record.latitude,
-    );
-    let height;
-    if (scene.sampleHeightSupported) {
-      try {
-        height = scene.sampleHeight(location, [entity]);
-      } catch {
-        /* tiles may still be streaming */
-      }
-    }
-    if (!validAlprGroundHeight(height) && scene.globe.show)
-      height = scene.globe.getHeight?.(location);
-    if (!validAlprGroundHeight(height))
-      height = cachedGroundFloor(record.latitude, record.longitude);
-    if (!validAlprGroundHeight(height)) return;
-    const next = Cesium.Cartesian3.fromDegrees(
-      record.longitude,
-      record.latitude,
-      height,
-    );
-    if (
-      !entity.gevAlprDisplayPosition ||
-      Cesium.Cartesian3.distance(next, entity.gevAlprDisplayPosition) > 0.1
-    ) {
-      entity.gevAlprDisplayPosition = next;
+    const height = groundHeight(record);
+    if (height === null) return;
+    const next = fromDegrees(record.longitude, record.latitude, height);
+    const shown = marker?.displayPosition;
+    if (!shown || distance(next, shown) > 0.1) {
+      alprMarkers.write(carrier).displayPosition = next;
       governorRequestRender('alpr-anchor');
     }
   }
 
   function installInteraction(viewer) {
-    if (state.clickHandler) return;
-    state.clickHandler = new Cesium.ScreenSpaceEventHandler(
-      viewer.scene.canvas,
-    );
-    state.clickHandler.setInputAction((click) => {
-      // A tool owns the pointer (src/data/inputOwnership.js): yield the click.
-      if (!isPointerFree()) return;
+    if (state.clickSubscription) return;
+    state.clickSubscription = inputFor(viewer).onClick((event) => {
       if (!state.enabled) return;
-      const picked = viewer.scene.pick(click.position);
+      // Another layer's card or label painted on top takes the click: the item
+      // under it does not act, and the click is not empty space either.
+      if (isUnderOtherCard(event)) return;
+      // The painted overlay answers first; the scene is picked only if not.
+      const hit = event.drawHit;
       const id =
-        overlay.pick(click.position) ||
-        (typeof picked?.id?.id === 'string' ? picked.id.id : null);
+        overlay.pick(event.screenPosition) ||
+        (hit && hit.set === markers.icons?.id ? hit.id : null);
       if (
         id &&
         state.recordById.has(id) &&
@@ -442,21 +553,19 @@ export function createAlprPresentation({ state, services, source }) {
       )
         selectRecord(id);
       else if (state.selectedId) clearSelection();
-    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+    });
   }
   return {
     initOverlay: () => overlay.init(),
     destroyOverlay: () => overlay.destroy(),
-    markerColor,
     viewportBox,
     clearRendered,
-    hideOnMapCredit,
-    presentOnMapCredit,
     renderRecords,
     selectRecord,
     focusNearest,
     clearSelection,
     updateSelectedAnchor,
     installInteraction,
+    prepareFloors,
   };
 }

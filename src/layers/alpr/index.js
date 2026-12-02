@@ -1,31 +1,44 @@
-import * as Cesium from 'cesium';
+import { isFollowing } from '../../data/followed.js';
+import { createUnavailableRetry } from '../../data/unavailableRetry.js';
+import { isUnavailableCapability } from '../../sources/capability.js';
+import {
+  cameraOf,
+  drawOf,
+  findCredits,
+  findFrame,
+} from '../../render/rendererOf.js';
 import {
   LAYER_ID,
   REQUEST_DEBOUNCE_MS,
-  QUERY_LIMIT,
-  MAX_RENDERED,
-  QUERY_SNAP_DEGREES,
   QUERY_REUSE_MS,
   ALPR_COLOR,
 } from './policy.js';
 import {
   snapAlprBox,
   boxContains,
-  destinationPointDeg,
-  alprRetryDelayMs,
   validateAlprSnapshot,
-  alprCreditMarkup,
+  alprCredit,
 } from './model.js';
 import { createAlprPresentation } from './presentation.js';
+import { createAlprMarkerSet } from './markerState.js';
+import { t, tn, msg } from '../../i18n/index.js';
+
+let instances = 0;
 
 /**
  * Own one layer's requests, records, display and viewer subscriptions.
  * A source fetches a bounded box with an AbortSignal and resolves
- * { records, stale, saturated }. Records use stable string ids and latitude /
+ * { records, stale, saturated }, optionally with `coverage` (the bounds its
+ * records fully cover, reused for later views inside it) and `zoom` (their
+ * tile precision; `source.detailZoom(box)` names the zoom a view needs). Records use stable string ids and latitude /
  * longitude in degrees; optional directionDeg is a compass bearing [0, 360).
- * Manufacturer, operator and cameraType are optional display fields.
+ * Manufacturer, operator, cameraType and model are optional display fields;
+ * model only selects a vendored datasheet line (modelSpecs.js), never shown
+ * as text.
  * Source label and attribution { name, description, text, href } identify the
- * actual provider; href must be HTTPS. Provider payload parsing stays in source.
+ * actual provider; href must be HTTPS. `text` and `href` are its credit, in
+ * the "Data attribution" list while the layer is on. Provider payload parsing
+ * stays in source.
  * Context services remove obsolete records with
  * removeEntityContextsForLayer(layerId, { retainIds: Set<string> }), preserving
  * retained selection without dispatching a new selection event.
@@ -39,10 +52,10 @@ export function createAlprCamerasLayer({ source, services } = {}) {
 
   const state = {
     viewer: null,
-    dataSource: null,
-    credit: null,
-    creditTimer: null,
-    creditPresented: false,
+    /** The camera markers, drawn as one icon set. */
+    markers: createAlprMarkerSet(),
+    /** The source's credit while the layer is on: its Off. */
+    creditOff: null,
     enabled: false,
     records: [],
     recordById: new Map(),
@@ -63,24 +76,28 @@ export function createAlprCamerasLayer({ source, services } = {}) {
     moveEndRemove: null,
     postRenderRemove: null,
     lastAnchorSampleAt: 0,
-    clickHandler: null,
+    clickSubscription: null,
     debounceTimer: null,
     /** Snapped box of the last successful query; a view still inside it reuses its records. */
     lastQueryBox: null,
+    /** Extract zoom of the accepted records (null for sources without tiles). */
+    lastQueryZoom: null,
+    /** Increments whenever the displayed camera set changes (QA stability probe). */
+    renderRevision: 0,
+    /** Cameras in view beyond the render cap. */
+    renderSaturated: false,
   };
   const {
     initOverlay,
     destroyOverlay,
     viewportBox,
     clearRendered,
-    hideOnMapCredit,
-    presentOnMapCredit,
     renderRecords,
-    selectRecord,
     focusNearest,
     clearSelection,
     updateSelectedAnchor,
     installInteraction,
+    prepareFloors,
   } = createAlprPresentation({ state, services, source });
 
   function setAlprStatus(status, error = null) {
@@ -90,29 +107,36 @@ export function createAlprCamerasLayer({ source, services } = {}) {
     governorRequestRender('alpr-status');
   }
 
-  function scheduleUnavailableRetry() {
-    if (!state.enabled) return;
-    clearTimeout(state.retryTimer);
-    state.retryDelayMs = alprRetryDelayMs(state.retryDelayMs);
-    state.retryAt = Date.now() + state.retryDelayMs;
-    state.retryTimer = setTimeout(() => {
-      state.retryTimer = null;
-      state.retryAt = 0;
-      if (state.enabled && !state.loading) loadCameras();
-    }, state.retryDelayMs);
-  }
+  const retry = createUnavailableRetry(state, () => loadCameras());
 
-  function clearUnavailableRetry({ resetBackoff = true } = {}) {
-    clearTimeout(state.retryTimer);
-    state.retryTimer = null;
-    state.retryAt = 0;
-    if (resetBackoff) state.retryDelayMs = 0;
+  /** Whether accepted records already answer `box` without a request. */
+  function canReuse(box) {
+    const detailZoom = source.detailZoom?.(box) ?? null;
+    return Boolean(
+      state.lastQueryBox &&
+      boxContains(state.lastQueryBox, box) &&
+      (state.lastQueryZoom == null ||
+        detailZoom == null ||
+        state.lastQueryZoom >= detailZoom - 1) &&
+      state.lastUpdate &&
+      Date.now() - state.lastUpdate < QUERY_REUSE_MS &&
+      !state.stale &&
+      state.status !== 'unavailable',
+    );
   }
 
   function scheduleLoad() {
     if (!state.enabled) return;
-    clearUnavailableRetry({ resetBackoff: false });
+    retry.clear({ resetBackoff: false });
     clearTimeout(state.debounceTimer);
+    // A view the accepted tiles already cover is a local filter: show it now.
+    // Only a view that needs a request waits out the debounce.
+    const box = viewportBox(state.viewer);
+    if (box && canReuse(box)) {
+      state.debounceTimer = null;
+      loadCameras();
+      return;
+    }
     state.debounceTimer = setTimeout(() => {
       state.debounceTimer = null;
       loadCameras();
@@ -123,7 +147,7 @@ export function createAlprCamerasLayer({ source, services } = {}) {
     if (!state.enabled || !state.viewer) return;
     clearTimeout(state.debounceTimer);
     state.debounceTimer = null;
-    clearUnavailableRetry({ resetBackoff: false });
+    retry.clear({ resetBackoff: false });
     const box = viewportBox(state.viewer);
     if (!box) {
       state.abort?.abort();
@@ -131,7 +155,7 @@ export function createAlprCamerasLayer({ source, services } = {}) {
       state.pendingQueryBox = null;
       state.loading = false;
       state.retrying = false;
-      clearUnavailableRetry();
+      retry.clear();
       renderRecords();
       setAlprStatus('zoom-in');
       return;
@@ -142,14 +166,9 @@ export function createAlprCamerasLayer({ source, services } = {}) {
     // request still in flight was for a viewport the user has since left, so it
     // is aborted rather than allowed to replace the records that already cover
     // this view. Failed queries never replace the last successful box.
-    if (
-      state.lastQueryBox &&
-      boxContains(state.lastQueryBox, box) &&
-      state.lastUpdate &&
-      Date.now() - state.lastUpdate < QUERY_REUSE_MS &&
-      !state.stale &&
-      state.status !== 'unavailable'
-    ) {
+    // Reuse also needs the accepted records to be precise enough for this view:
+    // one zoom coarser than the view would pick is a few metres, never more.
+    if (canReuse(box)) {
       if (state.abort) {
         state.abort.abort();
         state.abort = null;
@@ -158,14 +177,13 @@ export function createAlprCamerasLayer({ source, services } = {}) {
       }
       renderRecords();
       state.retrying = false;
-      setAlprStatus(
-        state.dataSource.entities.values.length ? 'ready' : 'empty',
-      );
+      setAlprStatus(state.markers.size ? 'ready' : 'empty');
       return;
     }
     // A move inside an in-flight query must not abort and restart that query.
     if (state.abort && boxContains(state.pendingQueryBox, box)) {
-      renderRecords();
+      // The accepted records may cover only part of the new view. Re-filtering
+      // them during floor preparation creates an intermediate marker set.
       return;
     }
     const queryBox = snapAlprBox(box);
@@ -176,7 +194,8 @@ export function createAlprCamerasLayer({ source, services } = {}) {
     state.loading = true;
     state.retrying = state.status === 'unavailable' || state.retryDelayMs > 0;
     setAlprStatus('loading');
-    renderRecords();
+    // Keep the current markers until the new view's records land, so a still
+    // camera sees one update instead of old records re-filtered, then new ones.
     try {
       const snapshot = await source.fetch(queryBox, requestAbort.signal);
       if (
@@ -185,27 +204,48 @@ export function createAlprCamerasLayer({ source, services } = {}) {
         !state.enabled
       )
         return;
+      if (snapshot.zoomIn) {
+        state.records = [];
+        state.recordById.clear();
+        state.noCoverage = false;
+        state.lastQueryBox = null;
+        state.lastQueryZoom = null;
+        retry.clear();
+        renderRecords();
+        setAlprStatus('zoom-in');
+        return;
+      }
       const { records, stale, saturated } = validateAlprSnapshot(snapshot);
+      // Resolve marker floors (bounded wait, warm cells answer at once) so new
+      // markers are placed on the floor instead of clamped then moved.
+      await prepareFloors(records);
+      if (
+        requestAbort.signal.aborted ||
+        state.abort !== requestAbort ||
+        !state.enabled
+      )
+        return;
+      state.noCoverage = snapshot.noCoverage === true;
       state.records = records;
       state.recordById = new Map(records.map((r) => [r.id, r]));
       state.lastUpdate = Date.now();
       state.stale = stale;
-      // Saturated when the QUERY truncated OR the render cap would hide cameras:
-      // either way the view holds more than the screen shows, and the user must
-      // be told rather than left with a count that disagrees with the map.
-      state.saturated = saturated || records.length > MAX_RENDERED;
-      state.lastQueryBox = queryBox;
-      clearUnavailableRetry();
+      // Saturated when the QUERY truncated; the render cap is judged against
+      // the cameras in view (renderSaturated). Either way the row says so.
+      state.saturated = saturated;
+      // The fetched tiles cover more than the view: pans inside them are free.
+      state.lastQueryBox =
+        snapshot.coverage && boxContains(snapshot.coverage, queryBox)
+          ? snapshot.coverage
+          : queryBox;
+      state.lastQueryZoom = Number.isInteger(snapshot.zoom)
+        ? snapshot.zoom
+        : null;
+      retry.clear();
       // Stale and saturated are independent facts; a cached response that also
       // hit the cap must still warn about coverage, not just about freshness.
       renderRecords();
-      setAlprStatus(
-        state.dataSource.entities.values.length
-          ? stale
-            ? 'stale'
-            : 'ready'
-          : 'empty',
-      );
+      setAlprStatus(state.markers.size ? (stale ? 'stale' : 'ready') : 'empty');
     } catch (error) {
       if (
         error?.name === 'AbortError' ||
@@ -217,9 +257,9 @@ export function createAlprCamerasLayer({ source, services } = {}) {
       state.stale = Boolean(state.lastUpdate);
       setAlprStatus(
         'unavailable',
-        error?.message || 'Camera source temporarily unavailable',
+        error?.message || msg('Camera source temporarily unavailable'),
       );
-      scheduleUnavailableRetry();
+      if (!isUnavailableCapability(error)) retry.schedule();
     } finally {
       if (state.abort === requestAbort) {
         state.abort = null;
@@ -235,45 +275,48 @@ export function createAlprCamerasLayer({ source, services } = {}) {
     id: LAYER_ID,
     name: 'ALPR Cameras',
     icon: '📷',
-    source: source.label || 'Mapped camera locations',
+    // English in layer state; the layer row translates it.
+    source: source.label || msg('Mapped camera locations'),
     updateInterval: 0,
-    statsRefreshInterval: 1000,
     init(viewer) {
       if (state.viewer) throw new Error('ALPR layer is already initialized');
       state.viewer = viewer;
-      state.dataSource = new Cesium.CustomDataSource('alpr-cameras');
-      const creditMarkup = alprCreditMarkup(source.attribution);
-      state.credit = creditMarkup
-        ? new Cesium.Credit(creditMarkup, true)
-        : null;
-      viewer.dataSources.add(state.dataSource);
-      state.moveEndRemove =
-        viewer.camera.moveEnd.addEventListener(scheduleLoad);
+      state.markers.attach(
+        drawOf(viewer).icons({
+          id: `${LAYER_ID}:${++instances}:markers`,
+          show: state.enabled,
+        }),
+      );
+      state.moveEndRemove = cameraOf(viewer).on('moveEnd', scheduleLoad);
       state.postRenderRemove =
-        viewer.scene.postRender?.addEventListener(updateSelectedAnchor);
+        findFrame(viewer)?.on('postRender', () => updateSelectedAnchor()) ??
+        null;
       initOverlay();
       installInteraction(viewer);
     },
     enable() {
       if (state.enabled) return;
       state.enabled = true;
-      state.creditPresented = false;
+      const credit = alprCredit(source.attribution);
+      if (credit)
+        state.creditOff = findCredits(state.viewer)?.addStatic(credit) ?? null;
       registerPickOwner(LAYER_ID, (id) => state.recordById.has(id));
-      state.dataSource.show = true;
+      state.markers.icons.show = true;
       // DataLayerManager calls update() right after enable(); it owns the first fetch.
     },
     disable() {
       state.enabled = false;
-      hideOnMapCredit();
+      state.creditOff?.();
+      state.creditOff = null;
       unregisterPickOwner(LAYER_ID);
-      clearUnavailableRetry();
+      retry.clear();
       clearTimeout(state.debounceTimer);
       state.abort?.abort();
       state.abort = null;
       state.pendingQueryBox = null;
       state.loading = false;
       state.retrying = false;
-      if (state.dataSource) state.dataSource.show = false;
+      if (state.markers.icons) state.markers.icons.show = false;
       clearSelection();
       clearRendered();
       setAlprStatus('idle');
@@ -282,23 +325,23 @@ export function createAlprCamerasLayer({ source, services } = {}) {
       return loadCameras();
     },
     destroy(viewer = state.viewer) {
+      state.creditOff?.();
+      state.creditOff = null;
+      source.destroy?.();
       this.disable();
       destroyOverlay();
       state.moveEndRemove?.();
       state.moveEndRemove = null;
       state.postRenderRemove?.();
       state.postRenderRemove = null;
-      state.clickHandler?.destroy();
-      state.clickHandler = null;
+      state.clickSubscription?.();
+      state.clickSubscription = null;
       clearRendered();
-      if (state.dataSource && viewer)
-        viewer.dataSources.remove(state.dataSource, true);
-      state.dataSource = null;
-      state.credit = null;
-      state.creditPresented = false;
+      state.markers.dispose();
       state.records = [];
       state.recordById = new Map();
       state.lastQueryBox = null;
+      state.lastQueryZoom = null;
       state.lastUpdate = null;
       state.error = null;
       state.status = 'idle';
@@ -307,40 +350,85 @@ export function createAlprCamerasLayer({ source, services } = {}) {
       state.viewer = null;
     },
     getRowControls() {
-      const count = state.dataSource?.entities.values.length || 0;
+      const count = state.markers.size;
       return {
         chips: [
           {
             id: 'find-camera',
-            label: 'SHOW NEAREST',
-            title: state.viewer?.trackedEntity
-              ? 'Stop following the current object before navigating to a camera'
-              : 'Move to the nearest loaded camera and show its details',
-            disabled:
-              !state.enabled || !count || Boolean(state.viewer?.trackedEntity),
+            label: t('SHOW NEAREST'),
+            title: isFollowing(state.viewer)
+              ? t(
+                  'Stop following the current object before navigating to a camera',
+                )
+              : t('Move to the nearest loaded camera and show its details'),
+            disabled: !state.enabled || !count || isFollowing(state.viewer),
             onClick: focusNearest,
           },
         ],
         legend: [
           {
-            label: 'Camera badges',
+            label: t('Camera badges'),
             color: ALPR_COLOR,
             count,
-            blurb:
+            blurb: t(
               'Cyan cameras turn coral when selected. Wedges illustrate mapped direction, not measured coverage. Nearby cameras may be outside the screen.',
+            ),
           },
         ],
       };
     },
+    /**
+     * Snapshot loaded ALPR cameras (the nearby query box) as plain JSON-safe records for the analyst
+     * query engine. On demand only (once per spoken query); [] while the
+     * layer is off.
+     * @param {number} [maxCount=Infinity] Most records to return.
+     * @returns {Array<Object>} {id, lat, lon, operator, manufacturer, cameraType, directionDeg}.
+     */
+    getAnalystRecords(maxCount = Infinity) {
+      if (!state.enabled) return [];
+      const result = [];
+      for (const record of state.records || []) {
+        if (result.length >= maxCount) break;
+        if (
+          !Number.isFinite(record.latitude) ||
+          !Number.isFinite(record.longitude)
+        )
+          continue;
+        result.push({
+          id: record.id,
+          lat: record.latitude,
+          lon: record.longitude,
+          operator: record.operator ?? null,
+          manufacturer: record.manufacturer ?? null,
+          cameraType: record.cameraType ?? null,
+          directionDeg: Number.isFinite(record.directionDeg)
+            ? record.directionDeg
+            : null,
+        });
+      }
+      return result;
+    },
     getStats() {
       return {
-        count: state.dataSource?.entities.values.length || 0,
-        countLabel: state.enabled
-          ? `${state.dataSource?.entities.values.length || 0} nearby`
-          : '',
+        count: state.markers.size,
+        countLabel:
+          state.enabled && !state.noCoverage && state.status !== 'zoom-in'
+            ? Number.isInteger(state.onScreen)
+              ? tn(
+                  state.markers.size,
+                  '{count} nearby · {onScreen} on screen',
+                  '{count} nearby · {onScreen} on screen',
+                  { onScreen: state.onScreen },
+                )
+              : tn(state.markers.size, '{count} nearby', '{count} nearby')
+            : '',
+        noCoverage: Boolean(state.noCoverage),
         lastUpdate: state.lastUpdate,
         stale: state.stale,
-        saturated: state.saturated,
+        saturated: state.saturated || state.renderSaturated,
+        renderRevision: state.renderRevision,
+        onScreen: state.onScreen ?? null,
+        shown: state.markers.size,
         error: state.error,
         status: state.status,
         loading: state.loading,
@@ -351,19 +439,26 @@ export function createAlprCamerasLayer({ source, services } = {}) {
           : 0,
         loadingLabel: state.loading
           ? state.retrying
-            ? 'retrying mapped ALPR cameras'
-            : 'loading mapped ALPR cameras'
-          : state.status === 'zoom-in'
-            ? 'Zoom in to load mapped cameras'
-            : [
-                state.stale ? 'Showing cached locations' : '',
-                state.saturated ? 'Coverage limited — zoom in' : '',
-                state.status === 'empty'
-                  ? 'No mapped cameras returned — coverage is incomplete'
-                  : '',
-              ]
-                .filter(Boolean)
-                .join(' · '),
+            ? t('retrying mapped ALPR cameras')
+            : t('loading mapped ALPR cameras')
+          : state.noCoverage
+            ? t('No ALPR data for this area — US and Canada only')
+            : state.status === 'zoom-in'
+              ? t('Zoom in to load mapped cameras')
+              : [
+                  state.stale ? t('Showing cached locations') : '',
+                  state.saturated || state.renderSaturated
+                    ? t('Coverage limited — zoom in')
+                    : '',
+                  state.status === 'empty'
+                    ? t('No ALPR data for this area')
+                    : '',
+                  state.status === 'ready' && state.onScreen === 0
+                    ? t('None on screen — nearby cameras are outside the view')
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · '),
       };
     },
   };
@@ -372,8 +467,6 @@ export function createAlprCamerasLayer({ source, services } = {}) {
 export {
   snapAlprBox,
   boxContains,
-  destinationPointDeg,
-  alprRetryDelayMs,
   isAlprSurveillanceType,
   normalizeAlprNode,
   buildOverpassQuery,
@@ -384,4 +477,4 @@ export {
   QUERY_SNAP_DEGREES,
   QUERY_REUSE_MS,
 } from './policy.js';
-export { createOverpassAlprSource } from './source.js';
+export { createOverpassAlprSource, createAlprTileSource } from './source.js';

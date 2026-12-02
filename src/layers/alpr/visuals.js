@@ -1,6 +1,28 @@
-import * as Cesium from 'cesium';
-import { destinationPointDeg } from './model.js';
-import { DIRECTION_CONE_M, DIRECTION_CONE_HALF_ANGLE_DEG } from './policy.js';
+import { fromDegrees } from '../../geo/index.js';
+import { destinationPoint } from '../../geoDistance.js';
+import { lookupAlprModelSpec } from './modelSpecs.js';
+import { specSummary } from '../cctv/modelSpecs.js';
+import {
+  DIRECTION_CONE_M,
+  DIRECTION_CONE_HALF_ANGLE_DEG,
+  MARKER_SCALE_BY_DISTANCE,
+} from './policy.js';
+import { roundHeadingDegrees } from '../../data/headingDegrees.js';
+
+/**
+ * Badge scale at a camera distance, matching the native badges'
+ * scale-by-distance (linear between near and far, clamped outside).
+ * @param {number} distanceM Camera-to-marker distance.
+ * @returns {number} Scale factor.
+ */
+export function markerScale(distanceM) {
+  const [near, nearScale, far, farScale] = MARKER_SCALE_BY_DISTANCE;
+  if (!Number.isFinite(distanceM) || distanceM <= near) return nearScale;
+  if (distanceM >= far) return farScale;
+  return (
+    nearScale + ((distanceM - near) / (far - near)) * (farScale - nearScale)
+  );
+}
 
 // Camera artwork and visual treatment contributed by Manjunath (@manjunath22466).
 // Module-relative assets also resolve when the layer is consumed by another app.
@@ -31,7 +53,7 @@ export function alprLabelDetails(record, source) {
     sourceName === 'OpenStreetMap' ? 'OSM MAPPED' : `Source: ${sourceName}`,
   ];
   if (Number.isFinite(record.directionDeg))
-    details.push(`DIRECTION ${Math.round(record.directionDeg)}°`);
+    details.push(`DIRECTION ${roundHeadingDegrees(record.directionDeg)}°`);
   const equipment = [
     ...new Set(
       [record.manufacturer, record.operator, record.cameraType]
@@ -44,29 +66,51 @@ export function alprLabelDetails(record, source) {
     ),
   ];
   if (equipment.length) details.push(equipment.join(' · '));
+  // Only a datasheet match is shown: the raw OSM `model` text never is.
+  const spec = lookupAlprModelSpec(record.model, record.manufacturer);
+  if (spec) {
+    // The equipment line usually names the maker already; the card does not wrap.
+    const withBrand = !equipment.some((line) =>
+      line.includes(spec.brand.toUpperCase()),
+    );
+    details.push(`SPEC ${specSummary(spec, { withBrand }).toUpperCase()}`);
+  }
   if (sourceName === 'OpenStreetMap') details.push('PUBLIC MAP DATA');
   return details;
 }
 
-/** Illustrative bearing wedge, not measured field of view or operating range. */
-export function directionWedgePositions(record, heightM = 0) {
+/**
+ * Illustrative bearing wedge, not measured field of view or operating range.
+ * @param {object} record Camera record.
+ * @param {number} [heightM] Apex height.
+ * @param {function(number, number): (number|null)} [heightAt] Optional height
+ *   for the two far corners (degrees lat, lon), so the wedge follows a slope
+ *   instead of floating level from the apex; falls back to the apex height.
+ * @returns {Array<{x: number, y: number, z: number}>|null} Apex, left and
+ *   right corners, ECEF.
+ */
+export function directionWedgePositions(record, heightM = 0, heightAt = null) {
   if (!Number.isFinite(record.directionDeg)) return null;
-  const left = destinationPointDeg(
+  const left = destinationPoint(
     record.latitude,
     record.longitude,
     record.directionDeg - DIRECTION_CONE_HALF_ANGLE_DEG,
     DIRECTION_CONE_M,
   );
-  const right = destinationPointDeg(
+  const right = destinationPoint(
     record.latitude,
     record.longitude,
     record.directionDeg + DIRECTION_CONE_HALF_ANGLE_DEG,
     DIRECTION_CONE_M,
   );
+  const corner = (point) => {
+    const height = heightAt?.(point.lat, point.lon);
+    return Number.isFinite(height) ? height : heightM;
+  };
   return [
-    Cesium.Cartesian3.fromDegrees(record.longitude, record.latitude, heightM),
-    Cesium.Cartesian3.fromDegrees(left.longitude, left.latitude, heightM),
-    Cesium.Cartesian3.fromDegrees(right.longitude, right.latitude, heightM),
+    fromDegrees(record.longitude, record.latitude, heightM),
+    fromDegrees(left.lon, left.lat, corner(left)),
+    fromDegrees(right.lon, right.lat, corner(right)),
   ];
 }
 
